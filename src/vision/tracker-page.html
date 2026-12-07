@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Airballs Tracker</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 12px;
+        min-width: 560px;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #0f172a;
+        color: #f8fafc;
+      }
+      .layout {
+        display: flex;
+        gap: 12px;
+        align-items: flex-start;
+      }
+      .left-pane {
+        width: 260px;
+        flex-shrink: 0;
+      }
+      .right-pane {
+        flex: 1;
+        min-width: 260px;
+        background: #020617;
+        border: 1px solid #334155;
+        border-radius: 8px;
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        height: 400px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      .title {
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .badge {
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #1e293b;
+        color: #94a3b8;
+      }
+      .badge.active {
+        background: #14532d;
+        color: #86efac;
+      }
+      .controls {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      button {
+        flex: 1;
+        padding: 6px 10px;
+        border: 1px solid #334155;
+        border-radius: 6px;
+        background: #1e293b;
+        color: #f8fafc;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #334155;
+      }
+      button.primary {
+        background: #2563eb;
+        border-color: #2563eb;
+      }
+      button.primary:hover {
+        background: #1d4ed8;
+      }
+      button.small {
+        flex: 0 0 auto;
+        padding: 3px 8px;
+        font-size: 11px;
+      }
+      .meta {
+        font-size: 12px;
+        color: #cbd5e1;
+        display: flex;
+        justify-content: space-between;
+        margin-bottom: 6px;
+      }
+      .telemetry {
+        font-size: 11px;
+        color: #94a3b8;
+        background: #1e293b;
+        border-radius: 6px;
+        padding: 6px 8px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px 8px;
+      }
+      .preview-wrap {
+        margin-top: 10px;
+        display: none;
+        border-radius: 8px;
+        overflow: hidden;
+        border: 1px solid #334155;
+        background: #020617;
+      }
+      .preview-wrap.visible {
+        display: block;
+      }
+      video,
+      canvas {
+        display: block;
+        width: 100%;
+        height: auto;
+        transform: scaleX(-1);
+      }
+      #webcam {
+        position: fixed;
+        top: -9999px;
+        left: -9999px;
+        width: 320px;
+        height: 240px;
+      }
+      .preview-wrap #webcam {
+        position: static;
+        width: 100%;
+        height: auto;
+      }
+      .log-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 6px;
+        padding-bottom: 6px;
+        border-bottom: 1px solid #1e293b;
+      }
+      .log-actions {
+        display: flex;
+        gap: 6px;
+      }
+      .log-list {
+        flex: 1;
+        overflow-y: auto;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        line-height: 1.4;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .log-item {
+        background: #0f172a;
+        border: 1px solid #1e293b;
+        border-radius: 5px;
+        padding: 4px 6px;
+      }
+      .log-item-top {
+        display: flex;
+        justify-content: space-between;
+        color: #38bdf8;
+        font-weight: 600;
+      }
+      .log-item-meta {
+        color: #94a3b8;
+        font-size: 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="layout">
+      <div class="left-pane">
+        <div class="header">
+          <span class="title">Airballs</span>
+          <span id="status-badge" class="badge">Idle</span>
+        </div>
+
+        <div class="controls">
+          <button id="toggle-camera-btn" class="primary" type="button">Start Tracking</button>
+          <button id="toggle-preview-btn" type="button">Show Feed</button>
+        </div>
+
+        <div class="meta">
+          <span>Pose: <strong id="pose-readout">none</strong></span>
+          <span id="fps-readout">0 FPS</span>
+        </div>
+
+        <div class="telemetry">
+          <span>Dir: <strong id="dir-readout">neutral</strong></span>
+          <span>Pinch: <strong id="pinch-readout">1.00</strong></span>
+          <span>X: <strong id="x-readout">0.50</strong></span>
+          <span>Y: <strong id="y-readout">0.50</strong></span>
+        </div>
+
+        <div id="preview-wrap" class="preview-wrap">
+          <video id="webcam" autoplay playsinline muted></video>
+          <canvas id="overlay-canvas" width="320" height="240"></canvas>
+        </div>
+      </div>
+
+      <div class="right-pane">
+        <div class="log-header">
+          <span class="title">Interaction Log</span>
+          <div class="log-actions">
+            <button id="copy-logs-btn" class="small" type="button">Copy JSON</button>
+            <button id="clear-logs-btn" class="small" type="button">Clear</button>
+          </div>
+        </div>
+        <div id="log-list" class="log-list"></div>
+      </div>
+    </div>
+
+    <script type="module" src="./tracker-page.ts"></script>
+  </body>
+</html>
