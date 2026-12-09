@@ -26,6 +26,11 @@ function dist2D(a: LandmarkPoint, b: LandmarkPoint): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
+/** Distance between two 3D landmarks (falls back to 2D if z is omitted) */
+function dist3D(a: LandmarkPoint, b: LandmarkPoint): number {
+  return Math.hypot(a.x - b.x, a.y - b.y, (a.z ?? 0) - (b.z ?? 0));
+}
+
 /**
  * Checks whether index, middle, ring, or pinky is extended by comparing
  * fingertip-to-wrist distance against PIP joint-to-wrist distance.
@@ -111,9 +116,10 @@ export function analyzeHandLandmarks(landmarks: LandmarkPoint[]): HandAnalysis {
   const fingersExt = [indexExt, middleExt, ringExt, pinkyExt];
   const extendedCount = fingersExt.filter(Boolean).length + (thumbExt ? 1 : 0);
 
-  // Pinch check: thumb tip (4) close to index tip (8)
-  const pinchRatio = dist2D(thumbTip, indexTip) / handScale;
-  const isPinching = pinchRatio < 0.34;
+  // 3D scale-normalized pinch check so hand tilt/perspective doesn't skew pinch detection
+  const pinchScale = Math.max(dist3D(wrist, middleMcp), 0.05);
+  const pinchRatio = dist3D(thumbTip, indexTip) / pinchScale;
+  const isPinching = pinchRatio < 0.35;
 
   // Use index fingertip (8) for pointing/pinching, middle MCP (9) for broad hand motion
   const rawX = indexExt || isPinching ? indexTip.x : middleMcp.x;
@@ -147,9 +153,9 @@ export function analyzeHandLandmarks(landmarks: LandmarkPoint[]): HandAnalysis {
   const dx = indexTip.x - indexMcp.x;
   const dy = indexTip.y - indexMcp.y;
   let pointDirection: PointDirection = "neutral";
-  if (dy < 0 && Math.abs(dy) > Math.abs(dx) * 0.75) {
+  if (dy < 0 && Math.abs(dy) > Math.abs(dx) * 1.15) {
     pointDirection = "up";
-  } else if (dy > 0 && Math.abs(dy) > Math.abs(dx) * 0.55) {
+  } else if (dy > 0 && Math.abs(dy) > Math.abs(dx) * 1.15) {
     pointDirection = "down";
   }
 

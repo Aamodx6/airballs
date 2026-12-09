@@ -57,8 +57,10 @@ function getMediaElements(): HTMLMediaElement[] {
 }
 
 function getPlayingMedia(): HTMLMediaElement | null {
-  const list = getMediaElements();
-  return list.find((el) => !el.paused && !el.ended && el.readyState > 0) ?? null;
+  const playing = getMediaElements().filter((el) => !el.paused && !el.ended && el.readyState > 0);
+  if (playing.length === 0) return null;
+  playing.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight);
+  return playing[0] ?? null;
 }
 
 function getBestPausedMedia(): HTMLMediaElement | null {

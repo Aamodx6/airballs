@@ -15,6 +15,11 @@ export class VirtualCursor {
   private dataTransfer: DataTransfer | null = null;
   private lastDispatchedX = -1;
   private lastDispatchedY = -1;
+  private appearanceState: "idle" | "hover" | "drag" | "click" | null = null;
+  private rafId: number | null = null;
+  private pendingMove: { nx: number; ny: number; isDrag: boolean } | null = null;
+  private lastShortsScrollAt = 0;
+  private shortsScrollAccum = 0;
 
   constructor() {
     document.querySelectorAll("#airballs-virtual-cursor").forEach((node) => node.remove());
@@ -65,35 +70,51 @@ export class VirtualCursor {
     this.ensureMounted();
     this.visible = visible;
     this.el.style.opacity = visible ? "1" : "0";
+    if (!visible && this.rafId !== null) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+      this.pendingMove = null;
+    }
   }
 
   /** Accepts normalized [0..1] viewport coordinates */
   public moveNormalized(nx: number, ny: number): void {
-    this.updatePosition(nx, ny);
-    this.applyAppearance(this.isDragging ? 0.86 : this.isHoveringInteractive ? 1.15 : 1);
-    this.dispatchMove(this.isDragging ? 1 : 0);
+    this.scheduleMove(nx, ny, false);
   }
 
   public click(): void {
+    this.flushPendingMove();
     this.ensureMounted();
+    this.appearanceState = "click";
     this.applyAppearance(0.72);
     window.setTimeout(() => {
+      this.appearanceState = null;
       this.applyAppearance(this.isHoveringInteractive ? 1.15 : 1);
     }, 130);
 
     const target = this.getTargetElement();
     if (!target || target === this.el) return;
 
-    this.dispatchPointerAndMouse("pointerdown", "mousedown", target, 1, 0);
-    this.dispatchPointerAndMouse("pointerup", "mouseup", target, 0, 0);
-    target.dispatchEvent(new MouseEvent("click", this.createMouseInit(0, 0)));
+    this.dispatchPointerAndMouse("pointerdown", "mousedown", target, 1, 0, 1);
+    this.dispatchPointerAndMouse("pointerup", "mouseup", target, 0, 0, 1);
 
-    if (target instanceof HTMLElement && typeof target.focus === "function") {
-      target.focus({ preventScroll: true });
+    const clickTarget =
+      target instanceof HTMLElement
+        ? target
+        : (target.closest("a, button, [role='button']") ?? target);
+    clickTarget.dispatchEvent(new MouseEvent("click", this.createMouseInit(0, 0, 1)));
+
+    if (clickTarget instanceof HTMLElement && typeof clickTarget.focus === "function") {
+      clickTarget.focus({ preventScroll: true });
     }
   }
 
   public startDrag(nx: number, ny: number): void {
+    if (this.rafId !== null) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+      this.pendingMove = null;
+    }
     this.isDragging = true;
     this.updatePosition(nx, ny);
     this.applyAppearance(0.86);
@@ -102,7 +123,7 @@ export class VirtualCursor {
     this.activeTarget = target;
     if (!target) return;
 
-    this.dispatchPointerAndMouse("pointerdown", "mousedown", target, 1, 0);
+    this.dispatchPointerAndMouse("pointerdown", "mousedown", target, 1, 0, 1);
 
     // Support HTML5 draggable elements
     const draggable = target.closest('[draggable="true"]');
@@ -122,13 +143,44 @@ export class VirtualCursor {
   }
 
   public moveDrag(nx: number, ny: number): void {
+    this.scheduleMove(nx, ny, true);
+  }
+
+  private scheduleMove(nx: number, ny: number, isDrag: boolean): void {
+    // Update cursor transform immediately on GPU compositor layer for zero visual lag
+    this.updatePosition(nx, ny);
+    const scale = this.isDragging || isDrag ? 0.86 : this.isHoveringInteractive ? 1.15 : 1;
+    this.el.style.transform = `translate3d(${this.x.toFixed(1)}px, ${this.y.toFixed(1)}px, 0) scale(${scale})`;
+
+    this.pendingMove = { nx, ny, isDrag };
+    if (this.rafId !== null) return;
+    this.rafId = window.requestAnimationFrame(() => {
+      this.rafId = null;
+      this.flushPendingMove();
+    });
+  }
+
+  private flushPendingMove(): void {
+    const move = this.pendingMove;
+    if (!move) return;
+    this.pendingMove = null;
+    if (move.isDrag) {
+      this.performDragMove(move.nx, move.ny);
+    } else {
+      this.updatePosition(move.nx, move.ny);
+      this.applyAppearance(this.isDragging ? 0.86 : this.isHoveringInteractive ? 1.15 : 1);
+      this.dispatchMove(this.isDragging ? 1 : 0);
+    }
+  }
+
+  private performDragMove(nx: number, ny: number): void {
     this.updatePosition(nx, ny);
     this.applyAppearance(0.86);
 
     const hitTarget = this.getTargetElement();
     const moveTarget = this.activeTarget ?? hitTarget;
     if (moveTarget) {
-      this.dispatchPointerAndMouse("pointermove", "mousemove", moveTarget, 1, -1);
+      this.dispatchPointerAndMouse("pointermove", "mousemove", moveTarget, 1, 0);
     }
 
     if (this.dragSourceEl && hitTarget) {
@@ -188,50 +240,89 @@ export class VirtualCursor {
     }
 
     if (!target) return;
-    this.dispatchPointerAndMouse("pointerup", "mouseup", target, 0, 0);
+    this.dispatchPointerAndMouse("pointerup", "mouseup", target, 0, 0, 1);
   }
 
   public scroll(dx: number, dy: number): void {
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+
+    const activeShort = document.querySelector("ytd-reel-video-renderer[is-active]");
+    if (activeShort) {
+      this.shortsScrollAccum += dy;
+      const now = performance.now();
+      if (Math.abs(this.shortsScrollAccum) >= 24 && now - this.lastShortsScrollAt >= 450) {
+        const stepDy = this.shortsScrollAccum > 0 ? 120 : -120;
+        this.shortsScrollAccum = 0;
+        this.lastShortsScrollAt = now;
+        activeShort.dispatchEvent(
+          new WheelEvent("wheel", {
+            deltaX: 0,
+            deltaY: stepDy,
+            deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+            clientX: this.x,
+            clientY: this.y,
+            view: window,
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+          })
+        );
+      }
+      return;
+    }
+
     const target = this.getTargetElement();
     if (target) {
-      target.dispatchEvent(
-        new WheelEvent("wheel", {
-          deltaX: dx,
-          deltaY: dy,
-          deltaMode: WheelEvent.DOM_DELTA_PIXEL,
-          clientX: this.x,
-          clientY: this.y,
-          bubbles: true,
-          cancelable: true,
-        })
-      );
+      const wheelEvent = new WheelEvent("wheel", {
+        deltaX: dx,
+        deltaY: dy,
+        deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+        clientX: this.x,
+        clientY: this.y,
+        view: window,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      });
+      const notCanceled = target.dispatchEvent(wheelEvent);
+      if (!notCanceled) return;
 
       let el: Element | null = target;
       while (el && el !== document.documentElement && el !== document.body) {
-        const style = window.getComputedStyle(el);
-        const canScrollY =
-          (style.overflowY === "auto" || style.overflowY === "scroll" || style.overflowY === "overlay") &&
-          el.scrollHeight > el.clientHeight;
-        const canScrollX =
-          (style.overflowX === "auto" || style.overflowX === "scroll" || style.overflowX === "overlay") &&
-          el.scrollWidth > el.clientWidth;
+        const hasScrollableY = Math.abs(dy) > 0.5 && el.scrollHeight > el.clientHeight + 1;
+        const hasScrollableX = Math.abs(dx) > 0.5 && el.scrollWidth > el.clientWidth + 1;
 
-        if ((canScrollY && Math.abs(dy) > 0.1) || (canScrollX && Math.abs(dx) > 0.1)) {
-          const prevTop = el.scrollTop;
-          const prevLeft = el.scrollLeft;
-          el.scrollBy({ left: dx, top: dy, behavior: "auto" });
-          if (el.scrollTop !== prevTop || el.scrollLeft !== prevLeft) {
-            return;
+        if (hasScrollableY || hasScrollableX) {
+          const style = window.getComputedStyle(el);
+          const canScrollY =
+            hasScrollableY &&
+            (style.overflowY === "auto" || style.overflowY === "scroll" || style.overflowY === "overlay");
+          const canScrollX =
+            hasScrollableX &&
+            (style.overflowX === "auto" || style.overflowX === "scroll" || style.overflowX === "overlay");
+
+          if (canScrollY || canScrollX) {
+            const prevTop = el.scrollTop;
+            const prevLeft = el.scrollLeft;
+            el.scrollBy({ left: dx, top: dy, behavior: "instant" as ScrollBehavior });
+            if (el.scrollTop !== prevTop || el.scrollLeft !== prevLeft) {
+              return;
+            }
           }
         }
         el = el.parentElement;
       }
     }
 
-    window.scrollBy({ left: dx, top: dy, behavior: "auto" });
+    window.scrollBy({ left: dx, top: dy, behavior: "instant" as ScrollBehavior });
   }
 
   public destroy(): void {
+    if (this.rafId !== null) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.pendingMove = null;
     this.el.remove();
   }
 
@@ -247,8 +338,8 @@ export class VirtualCursor {
     const clampedX = Math.max(0, Math.min(1, nx));
     const clampedY = Math.max(0, Math.min(1, ny));
 
-    this.x = clampedX * window.innerWidth;
-    this.y = clampedY * window.innerHeight;
+    this.x = Math.min(Math.max(0, window.innerWidth - 1), clampedX * window.innerWidth);
+    this.y = Math.min(Math.max(0, window.innerHeight - 1), clampedY * window.innerHeight);
 
     if (!this.visible) {
       this.setVisible(true);
@@ -258,14 +349,22 @@ export class VirtualCursor {
   private applyAppearance(scale: number): void {
     this.el.style.transform = `translate3d(${this.x.toFixed(1)}px, ${this.y.toFixed(1)}px, 0) scale(${scale})`;
 
-    if (this.isDragging) {
-      this.el.style.backgroundColor = "rgba(255, 255, 255, 0.28)";
-      this.el.style.boxShadow = "0 0 10px rgba(255, 255, 255, 0.85), 0 0 6px rgba(0, 0, 0, 0.65)";
-      this.dotEl.style.backgroundColor = "#ffffff";
-    } else if (this.isHoveringInteractive) {
-      this.el.style.backgroundColor = "rgba(255, 255, 255, 0.2)";
-      this.el.style.boxShadow = "0 0 8px rgba(255, 255, 255, 0.65), 0 0 6px rgba(0, 0, 0, 0.65)";
-      this.dotEl.style.backgroundColor = "#ffffff";
+    const nextState = this.isDragging
+      ? "drag"
+      : this.isHoveringInteractive
+        ? "hover"
+        : "idle";
+    if (this.appearanceState === nextState) return;
+    this.appearanceState = nextState;
+
+    if (nextState === "drag") {
+      this.el.style.backgroundColor = "rgba(74, 222, 128, 0.28)";
+      this.el.style.boxShadow = "0 0 10px rgba(74, 222, 128, 0.85), 0 0 6px rgba(0, 0, 0, 0.65)";
+      this.dotEl.style.backgroundColor = "#4ade80";
+    } else if (nextState === "hover") {
+      this.el.style.backgroundColor = "rgba(56, 189, 248, 0.22)";
+      this.el.style.boxShadow = "0 0 8px rgba(56, 189, 248, 0.75), 0 0 6px rgba(0, 0, 0, 0.65)";
+      this.dotEl.style.backgroundColor = "#38bdf8";
     } else {
       this.el.style.backgroundColor = "rgba(255, 255, 255, 0.12)";
       this.el.style.boxShadow = "0 0 6px rgba(0, 0, 0, 0.65), inset 0 0 4px rgba(0, 0, 0, 0.25)";
@@ -287,23 +386,24 @@ export class VirtualCursor {
 
     if (target !== this.hoverTarget) {
       if (this.hoverTarget) {
-        this.dispatchPointerAndMouse("pointerout", "mouseout", this.hoverTarget, buttons, -1);
+        this.dispatchPointerAndMouse("pointerout", "mouseout", this.hoverTarget, buttons, 0);
       }
       this.hoverTarget = target;
       this.isHoveringInteractive = Boolean(target?.closest(INTERACTIVE_SELECTOR));
       if (target) {
-        this.dispatchPointerAndMouse("pointerover", "mouseover", target, buttons, -1);
+        this.dispatchPointerAndMouse("pointerover", "mouseover", target, buttons, 0);
       }
     }
 
     if (!target) return;
-    this.dispatchPointerAndMouse("pointermove", "mousemove", target, buttons, -1);
+    this.dispatchPointerAndMouse("pointermove", "mousemove", target, buttons, 0);
   }
 
-  private createMouseInit(buttons: number, button: number): MouseEventInit {
+  private createMouseInit(buttons: number, button: number, detail = 0): MouseEventInit {
     return {
       bubbles: true,
       cancelable: true,
+      composed: true,
       view: window,
       clientX: this.x,
       clientY: this.y,
@@ -311,6 +411,7 @@ export class VirtualCursor {
       screenY: window.screenY + this.y,
       buttons,
       button,
+      detail,
     };
   }
 
@@ -319,9 +420,10 @@ export class VirtualCursor {
     mouseType: string,
     target: Element,
     buttons: number,
-    button: number
+    button: number,
+    detail = 0
   ): void {
-    const mouseInit = this.createMouseInit(buttons, button);
+    const mouseInit = this.createMouseInit(buttons, button, detail);
     if (typeof PointerEvent !== "undefined") {
       target.dispatchEvent(
         new PointerEvent(pointerType, {
@@ -339,11 +441,13 @@ export class VirtualCursor {
   }
 
   private getTargetElement(): Element | null {
-    // Temporarily hide cursor so elementFromPoint hits the underlying page element
-    const prevDisplay = this.el.style.display;
-    this.el.style.display = "none";
-    const hit = document.elementFromPoint(this.x, this.y);
-    this.el.style.display = prevDisplay;
+    // Cursor has pointer-events: none, so elementFromPoint hits the underlying page element without toggling display
+    let hit = document.elementFromPoint(this.x, this.y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(this.x, this.y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
     return hit;
   }
 }

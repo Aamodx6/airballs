@@ -3,7 +3,7 @@ import { analyzeHandLandmarks, type LandmarkPoint, type PointDirection } from ".
 import { CoordinateSmoother } from "../gestures/smoothing";
 import { GestureStateMachine, type GestureEvent, type HandPose } from "../gestures/state-machine";
 
-const TARGET_INTERVAL_MS = 55; // ~18 FPS paced loop for smooth, low-lag tracking
+const TARGET_INTERVAL_MS = 16; // ~60Hz poll so every new 30 FPS camera frame is processed immediately
 const MAX_STORED_LOGS = 100;
 const STORAGE_KEY = "airballs_event_logs";
 
@@ -57,7 +57,7 @@ const toggleCameraBtn = document.getElementById("toggle-camera-btn") as HTMLButt
 const togglePreviewBtn = document.getElementById("toggle-preview-btn") as HTMLButtonElement;
 
 const ctx = canvasEl.getContext("2d");
-const smoother = new CoordinateSmoother({ alpha: 0.45 });
+const smoother = new CoordinateSmoother();
 const stateMachine = new GestureStateMachine();
 
 let handLandmarker: HandLandmarker | null = null;
@@ -65,9 +65,13 @@ let stream: MediaStream | null = null;
 let tickerWorker: Worker | null = null;
 let fallbackTimerId: number | null = null;
 let running = false;
+let starting = false;
 let showPreview = false;
-let lastDetectTime = 0;
 let lastVideoTime = -1;
+let lastDetectTs = 0;
+let lastTelemetryUpdateAt = 0;
+let lastSentCursorX = -1;
+let lastSentCursorY = -1;
 let fpsFrames = 0;
 let fpsWindowStart = performance.now();
 let handPresent = false;
@@ -79,39 +83,90 @@ let lastScrollLogAt = 0;
 let lastStorageFlushAt = 0;
 let interactionLogs: InteractionLogEntry[] = [];
 
-// Cached active web tab IDs to avoid chrome.tabs.query() on every frame
-let cachedActiveWebTabIds: number[] = [];
-const injectedTabs = new Set<number>();
+// Cached active web tab ID in the last-focused normal browser window
+let cachedActiveWebTabId: number | null = null;
+let selfWindowId: number | null = null;
+let focusDebounceTimer: number | null = null;
+const pendingInjections = new Set<number>();
 const tabPorts = new Map<number, chrome.runtime.Port>();
+
+chrome.windows.getCurrent((win) => {
+  selfWindowId = win.id ?? null;
+});
 
 function isWebUrl(url?: string): boolean {
   return Boolean(url && (url.startsWith("http://") || url.startsWith("https://")));
 }
 
+function setActiveWebTab(nextTabId: number | null): void {
+  if (cachedActiveWebTabId !== null && cachedActiveWebTabId !== nextTabId) {
+    sendToTab(cachedActiveWebTabId, { type: "hand_lost" });
+  }
+  cachedActiveWebTabId = nextTabId;
+}
+
 function refreshTargetTabs(): void {
-  chrome.tabs.query({ active: true, lastFocusedWindow: true }, (focusedTabs) => {
-    const focusedWeb = focusedTabs.filter((t) => t.id !== undefined && isWebUrl(t.url)).map((t) => t.id!);
-    if (focusedWeb.length > 0) {
-      cachedActiveWebTabIds = focusedWeb;
+  chrome.windows.getLastFocused({ windowTypes: ["normal"], populate: true }, (win) => {
+    const activeTab = win?.tabs?.find((t) => t.active && t.id !== undefined && isWebUrl(t.url));
+    if (activeTab?.id !== undefined) {
+      setActiveWebTab(activeTab.id);
       return;
     }
 
     chrome.tabs.query({ active: true, windowType: "normal" }, (normalTabs) => {
-      cachedActiveWebTabIds = normalTabs.filter((t) => t.id !== undefined && isWebUrl(t.url)).map((t) => t.id!);
+      const fallback = normalTabs.find((t) => t.id !== undefined && isWebUrl(t.url));
+      setActiveWebTab(fallback?.id ?? null);
     });
   });
 }
 
-chrome.tabs.onActivated.addListener(() => refreshTargetTabs());
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  chrome.windows.get(activeInfo.windowId, (win) => {
+    if (chrome.runtime.lastError || win?.type !== "normal") {
+      refreshTargetTabs();
+      return;
+    }
+    chrome.tabs.get(activeInfo.tabId, (tab) => {
+      if (!chrome.runtime.lastError && tab?.id !== undefined && isWebUrl(tab.url)) {
+        setActiveWebTab(tab.id);
+      } else {
+        refreshTargetTabs();
+      }
+    });
+  });
+});
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "loading" || changeInfo.url) {
+    tabPorts.delete(tabId);
+    pendingInjections.delete(tabId);
+    injectionAttemptedAt.delete(tabId);
+  }
   if (changeInfo.url || changeInfo.status === "complete") {
+    injectionAttemptedAt.delete(tabId);
     refreshTargetTabs();
   }
 });
-chrome.windows.onFocusChanged.addListener(() => refreshTargetTabs());
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId === selfWindowId) return;
+  if (focusDebounceTimer !== null) {
+    window.clearTimeout(focusDebounceTimer);
+    focusDebounceTimer = null;
+  }
+  if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    focusDebounceTimer = window.setTimeout(() => {
+      focusDebounceTimer = null;
+      refreshTargetTabs();
+    }, 120);
+    return;
+  }
+  refreshTargetTabs();
+});
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabPorts.delete(tabId);
-  injectedTabs.delete(tabId);
+  pendingInjections.delete(tabId);
+  if (cachedActiveWebTabId === tabId) {
+    cachedActiveWebTabId = null;
+  }
   refreshTargetTabs();
 });
 
@@ -250,164 +305,215 @@ async function initLandmarker(): Promise<HandLandmarker> {
 }
 
 async function startTracking(): Promise<void> {
-  if (running) return;
+  if (running || starting) return;
+  starting = true;
 
-  statusBadgeEl.textContent = "Starting...";
-  const landmarker = await initLandmarker();
+  try {
+    statusBadgeEl.textContent = "Starting...";
+    const landmarker = await initLandmarker();
 
-  stream = await navigator.mediaDevices.getUserMedia({
-    video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 30 }, facingMode: "user" },
-    audio: false,
-  });
+    const mediaStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 }, facingMode: "user" },
+      audio: false,
+    });
+    stream = mediaStream;
 
-  videoEl.srcObject = stream;
-  await videoEl.play();
-
-  running = true;
-  lastVideoTime = -1;
-  smoother.reset();
-  refreshTargetTabs();
-  toggleCameraBtn.textContent = "Stop Tracking";
-  statusBadgeEl.textContent = "Tracking";
-  statusBadgeEl.classList.add("active");
-
-  // Pre-inject content.js into all currently open http/https tabs so cursor works immediately on every tab
-  chrome.tabs.query({}, (allTabs) => {
-    for (const tab of allTabs) {
-      const tabId = tab.id;
-      if (tabId !== undefined && isWebUrl(tab.url) && !injectedTabs.has(tabId)) {
-        injectedTabs.add(tabId);
-        chrome.scripting
-          .executeScript({ target: { tabId }, files: ["content.js"] })
-          .catch(() => {
-            injectedTabs.delete(tabId);
-          });
+    const videoTrack = mediaStream.getVideoTracks()[0];
+    videoTrack?.addEventListener("ended", () => {
+      if (running) {
+        stopTracking();
+        statusBadgeEl.textContent = "Camera Lost";
       }
-    }
-  });
-
-  const tick = () => {
-    if (!running) return;
-
-    const now = performance.now();
-    if (now - lastDetectTime < TARGET_INTERVAL_MS - 5) return;
-    if (videoEl.readyState < 2 || videoEl.currentTime === lastVideoTime) return;
-
-    lastDetectTime = now;
-    lastVideoTime = videoEl.currentTime;
-
-    const results = landmarker.detectForVideo(videoEl, now);
-    const primaryHand = results.landmarks?.[0];
-
-    if (!primaryHand) {
-      missedFrames += 1;
-      if (missedFrames >= HAND_LOST_FRAMES) {
-        smoother.reset();
-        stateMachine.reset();
-        poseReadoutEl.textContent = "none";
-        dirReadoutEl.textContent = "neutral";
-        if (showPreview && ctx) {
-          ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
-        }
-        if (handPresent) {
-          handPresent = false;
-          lastLoggedPose = "none";
-          dispatchGestureEvent({ type: "hand_lost" });
-          recordInteraction({
-            time: new Date().toLocaleTimeString(),
-            pose: "none",
-            event: "hand_lost",
-            x: Number(xReadoutEl.textContent || 0.5),
-            y: Number(yReadoutEl.textContent || 0.5),
-            pinchRatio: 1,
-            pointDirection: "neutral",
-          });
-        }
-      }
-      return;
-    }
-
-    missedFrames = 0;
-    handPresent = true;
-    const analysis = analyzeHandLandmarks(primaryHand);
-    const { x, y } = smoother.mapAndSmooth(analysis.rawX, analysis.rawY);
-
-    poseReadoutEl.textContent = analysis.pose;
-    dirReadoutEl.textContent = analysis.pointDirection;
-    pinchReadoutEl.textContent = analysis.pinchRatio.toFixed(2);
-    xReadoutEl.textContent = x.toFixed(2);
-    yReadoutEl.textContent = y.toFixed(2);
-
-    const events = stateMachine.update({
-      pose: analysis.pose,
-      x,
-      y,
-      timestampMs: now,
-      pinchRatio: analysis.pinchRatio,
-      pointDirection: analysis.pointDirection,
     });
 
-    const triggerPoints: TriggerPoints = {
-      wrist: roundPoint(primaryHand[0]),
-      thumbTip: roundPoint(primaryHand[4]),
-      indexMcp: roundPoint(primaryHand[5]),
-      indexTip: roundPoint(primaryHand[8]),
-      middleMcp: roundPoint(primaryHand[9]),
-    };
+    videoEl.srcObject = mediaStream;
+    await videoEl.play();
 
-    if (analysis.pose !== lastLoggedPose && events.some((e) => e.type !== "cursor_move")) {
-      lastLoggedPose = analysis.pose;
-      recordInteraction({
-        time: new Date().toLocaleTimeString(),
-        pose: analysis.pose,
-        event: "pose_change",
-        x: Number(x.toFixed(4)),
-        y: Number(y.toFixed(4)),
-        pinchRatio: Number(analysis.pinchRatio.toFixed(3)),
-        pointDirection: analysis.pointDirection,
-        triggerPoints,
-      });
-    }
+    running = true;
+    lastVideoTime = -1;
+    lastDetectTs = 0;
+    lastSentCursorX = -1;
+    lastSentCursorY = -1;
+    smoother.reset();
+    refreshTargetTabs();
+    toggleCameraBtn.textContent = "Stop Tracking";
+    statusBadgeEl.textContent = "Tracking";
+    statusBadgeEl.classList.add("active");
 
-    for (const event of events) {
-      if (event.type === "tracking_paused") {
-        statusBadgeEl.textContent = event.paused ? "Paused" : "Tracking";
-        statusBadgeEl.classList.toggle("active", !event.paused);
-      } else if (event.type === "page_refresh") {
-        statusBadgeEl.textContent = "Refreshing...";
-        window.setTimeout(() => {
-          if (running) statusBadgeEl.textContent = "Tracking";
-        }, 800);
+    // Pre-inject content.js into all currently open http/https tabs so cursor works immediately on every tab
+    chrome.tabs.query({}, (allTabs) => {
+      for (const tab of allTabs) {
+        const tabId = tab.id;
+        if (tabId !== undefined && isWebUrl(tab.url) && !pendingInjections.has(tabId)) {
+          pendingInjections.add(tabId);
+          chrome.scripting
+            .executeScript({ target: { tabId }, files: ["content.js"] })
+            .catch(() => {})
+            .finally(() => {
+              pendingInjections.delete(tabId);
+            });
+        }
+      }
+    });
+
+    const processFrame = (frameSource: TexImageSource, rawNow: number) => {
+      const now = Math.max(rawNow, lastDetectTs + 0.01);
+      lastDetectTs = now;
+
+      const results = landmarker.detectForVideo(frameSource, now);
+      const primaryHand = results.landmarks?.[0];
+
+      if (!primaryHand) {
+        missedFrames += 1;
+        if (missedFrames >= HAND_LOST_FRAMES) {
+          smoother.reset();
+          stateMachine.reset();
+          lastSentCursorX = -1;
+          lastSentCursorY = -1;
+          poseReadoutEl.textContent = "none";
+          dirReadoutEl.textContent = "neutral";
+          if (showPreview && ctx) {
+            ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+          }
+          if (handPresent) {
+            handPresent = false;
+            lastLoggedPose = "none";
+            dispatchGestureEvent({ type: "hand_lost" });
+            recordInteraction({
+              time: new Date().toLocaleTimeString(),
+              pose: "none",
+              event: "hand_lost",
+              x: Number(xReadoutEl.textContent || 0.5),
+              y: Number(yReadoutEl.textContent || 0.5),
+              pinchRatio: 1,
+              pointDirection: "neutral",
+            });
+          }
+        }
+        return;
       }
 
-      if (
-        event.type !== "cursor_move" &&
-        (event.type !== "scroll" || now - lastScrollLogAt >= 1000)
-      ) {
-        if (event.type === "scroll") lastScrollLogAt = now;
+      missedFrames = 0;
+      handPresent = true;
+      const analysis = analyzeHandLandmarks(primaryHand);
+      const { x, y } = smoother.mapAndSmooth(analysis.rawX, analysis.rawY, now);
+
+      if (now - lastTelemetryUpdateAt >= 66 || analysis.pose !== lastLoggedPose) {
+        lastTelemetryUpdateAt = now;
+        poseReadoutEl.textContent = analysis.pose;
+        dirReadoutEl.textContent = analysis.pointDirection;
+        pinchReadoutEl.textContent = analysis.pinchRatio.toFixed(2);
+        xReadoutEl.textContent = x.toFixed(2);
+        yReadoutEl.textContent = y.toFixed(2);
+      }
+
+      const events = stateMachine.update({
+        pose: analysis.pose,
+        x,
+        y,
+        timestampMs: now,
+        pinchRatio: analysis.pinchRatio,
+        pointDirection: analysis.pointDirection,
+      });
+
+      let cachedTriggerPoints: TriggerPoints | null = null;
+      const getTriggerPoints = (): TriggerPoints => {
+        if (!cachedTriggerPoints) {
+          cachedTriggerPoints = {
+            wrist: roundPoint(primaryHand[0]),
+            thumbTip: roundPoint(primaryHand[4]),
+            indexMcp: roundPoint(primaryHand[5]),
+            indexTip: roundPoint(primaryHand[8]),
+            middleMcp: roundPoint(primaryHand[9]),
+          };
+        }
+        return cachedTriggerPoints;
+      };
+
+      if (analysis.pose !== lastLoggedPose && events.some((e) => e.type !== "cursor_move")) {
+        lastLoggedPose = analysis.pose;
         recordInteraction({
           time: new Date().toLocaleTimeString(),
           pose: analysis.pose,
-          event: event.type,
+          event: "pose_change",
           x: Number(x.toFixed(4)),
           y: Number(y.toFixed(4)),
           pinchRatio: Number(analysis.pinchRatio.toFixed(3)),
           pointDirection: analysis.pointDirection,
-          triggerPoints,
+          triggerPoints: getTriggerPoints(),
         });
       }
 
-      dispatchGestureEvent(event);
-    }
+      for (const event of events) {
+        if (event.type === "cursor_move") {
+          if (
+            Math.abs(event.x - lastSentCursorX) < 0.0005 &&
+            Math.abs(event.y - lastSentCursorY) < 0.0005
+          ) {
+            continue;
+          }
+          lastSentCursorX = event.x;
+          lastSentCursorY = event.y;
+        } else if (event.type === "tracking_paused") {
+          statusBadgeEl.textContent = event.paused ? "Paused" : "Tracking";
+          statusBadgeEl.classList.toggle("active", !event.paused);
+        } else if (event.type === "page_refresh") {
+          statusBadgeEl.textContent = "Refreshing...";
+          window.setTimeout(() => {
+            if (running) statusBadgeEl.textContent = "Tracking";
+          }, 800);
+        }
 
-    if (showPreview && ctx) {
-      drawLandmarks(primaryHand);
-    }
+        if (
+          event.type !== "cursor_move" &&
+          (event.type !== "scroll" || now - lastScrollLogAt >= 1000)
+        ) {
+          if (event.type === "scroll") lastScrollLogAt = now;
+          recordInteraction({
+            time: new Date().toLocaleTimeString(),
+            pose: analysis.pose,
+            event: event.type,
+            x: Number(x.toFixed(4)),
+            y: Number(y.toFixed(4)),
+            pinchRatio: Number(analysis.pinchRatio.toFixed(3)),
+            pointDirection: analysis.pointDirection,
+            triggerPoints: getTriggerPoints(),
+          });
+        }
 
-    updateFps(now);
-  };
+        dispatchGestureEvent(event);
+      }
 
-  startBackgroundTicker(tick);
+      if (showPreview && ctx) {
+        drawLandmarks(primaryHand);
+      }
+
+      updateFps(now);
+    };
+
+    let tickBusy = false;
+    const tick = () => {
+      if (!running || tickBusy) return;
+      if (videoEl.readyState < 2 || videoEl.currentTime === lastVideoTime) return;
+
+      tickBusy = true;
+      try {
+        lastVideoTime = videoEl.currentTime;
+        processFrame(videoEl, performance.now());
+      } catch (err) {
+        console.error("Airballs frame error:", err);
+      } finally {
+        tickBusy = false;
+      }
+    };
+
+    startBackgroundTicker(tick);
+  } catch (err) {
+    stopTracking();
+    throw err;
+  } finally {
+    starting = false;
+  }
 }
 
 function stopTracking(): void {
@@ -451,6 +557,26 @@ function updateFps(now: number): void {
   }
 }
 
+const injectionAttemptedAt = new Map<number, number>();
+
+function ensureContentInjected(tabId: number): void {
+  const now = performance.now();
+  const lastAttempt = injectionAttemptedAt.get(tabId) ?? 0;
+  if (pendingInjections.has(tabId) || now - lastAttempt < 2000) return;
+
+  pendingInjections.add(tabId);
+  injectionAttemptedAt.set(tabId, now);
+  chrome.scripting
+    .executeScript({
+      target: { tabId },
+      files: ["content.js"],
+    })
+    .catch(() => {})
+    .finally(() => {
+      pendingInjections.delete(tabId);
+    });
+}
+
 function getOrOpenPort(tabId: number): chrome.runtime.Port | null {
   const existing = tabPorts.get(tabId);
   if (existing) return existing;
@@ -459,6 +585,9 @@ function getOrOpenPort(tabId: number): chrome.runtime.Port | null {
     const port = chrome.tabs.connect(tabId, { name: "hand-stream" });
     port.onDisconnect.addListener(() => {
       tabPorts.delete(tabId);
+      if (chrome.runtime.lastError && running) {
+        ensureContentInjected(tabId);
+      }
     });
     tabPorts.set(tabId, port);
     return port;
@@ -468,33 +597,24 @@ function getOrOpenPort(tabId: number): chrome.runtime.Port | null {
 }
 
 function dispatchGestureEvent(event: GestureEvent): void {
-  // Route tab/browser actions through background service worker, and page actions to cached active tab(s)
+  // Route tab/browser actions through background service worker, and page actions to the active web tab
   if (event.type === "tab_swipe" || event.type === "tab_overview_toggle") {
     chrome.runtime.sendMessage({ source: "airballs-tracker", event }).catch(() => {});
     return;
   }
 
-  if (cachedActiveWebTabIds.length === 0) {
+  if (cachedActiveWebTabId === null) {
     refreshTargetTabs();
     return;
   }
 
-  if (event.type === "cursor_move" || event.type === "hand_lost") {
-    for (const tabId of cachedActiveWebTabIds) {
-      sendToTab(tabId, event);
-    }
-    return;
-  }
-
-  const primaryTabId = cachedActiveWebTabIds[0];
-  if (primaryTabId !== undefined) {
-    sendToTab(primaryTabId, event);
-  }
+  sendToTab(cachedActiveWebTabId, event);
 }
 
 function sendToTab(tabId: number, event: GestureEvent): void {
   if (event.type === "page_refresh") {
     tabPorts.delete(tabId);
+    pendingInjections.delete(tabId);
     chrome.tabs.reload(tabId).catch(() => {});
     return;
   }
@@ -510,18 +630,13 @@ function sendToTab(tabId: number, event: GestureEvent): void {
   }
 
   chrome.tabs.sendMessage(tabId, { source: "airballs-tracker", event }).catch(() => {
-    if (injectedTabs.has(tabId)) return;
-    injectedTabs.add(tabId);
-    chrome.scripting
-      .executeScript({
-        target: { tabId },
-        files: ["content.js"],
-      })
-      .catch(() => {
-        injectedTabs.delete(tabId);
-      });
+    ensureContentInjected(tabId);
   });
 }
+
+window.addEventListener("beforeunload", () => {
+  stopTracking();
+});
 
 toggleCameraBtn.addEventListener("click", async () => {
   if (running) {

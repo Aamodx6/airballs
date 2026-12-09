@@ -28,8 +28,20 @@ chrome.action.onClicked.addListener(async () => {
   });
 });
 
+async function getTargetNormalWindowId(): Promise<number | undefined> {
+  try {
+    const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+    if (win.id !== undefined) return win.id;
+  } catch {
+    // Ignore if no normal window is available
+  }
+  const normalWindows = await chrome.windows.getAll({ windowTypes: ["normal"] });
+  return normalWindows.find((w) => w.focused)?.id ?? normalWindows[0]?.id;
+}
+
 async function switchTab(direction: "prev" | "next"): Promise<void> {
-  const tabs = await chrome.tabs.query({ currentWindow: true });
+  const windowId = await getTargetNormalWindowId();
+  const tabs = await chrome.tabs.query(windowId !== undefined ? { windowId } : { currentWindow: true });
   if (tabs.length < 2) return;
 
   const activeIndex = tabs.findIndex((t) => t.active);
@@ -45,7 +57,8 @@ async function switchTab(direction: "prev" | "next"): Promise<void> {
 }
 
 async function getCurrentWindowTabs() {
-  const tabs = await chrome.tabs.query({ currentWindow: true });
+  const windowId = await getTargetNormalWindowId();
+  const tabs = await chrome.tabs.query(windowId !== undefined ? { windowId } : { currentWindow: true });
   return tabs.map((tab) => ({
     id: tab.id,
     title: tab.title ?? "Untitled Tab",

@@ -56,19 +56,20 @@ export interface StateMachineConfig {
 
 const DEFAULT_CONFIG: StateMachineConfig = {
   poseConfirmFrames: 3,
-  actionCooldownMs: 650,
-  swipeThreshold: 0.16,
-  dragDistanceThreshold: 0.03,
-  dwellClickMs: 3000,
-  dwellRadius: 0.05,
-  upScrollDelayMs: 3000,
-  downScrollDelayMs: 350,
+  actionCooldownMs: 0,
+  swipeThreshold: 0.22,
+  dragDistanceThreshold: 0.055,
+  dwellClickMs: 1200,
+  dwellRadius: 0.035,
+  upScrollDelayMs: 900,
+  downScrollDelayMs: 1100,
 };
 
 export class GestureStateMachine {
   private readonly cfg: StateMachineConfig;
   private candidatePose: HandPose = "none";
   private candidateCount = 0;
+  private candidateStartMs = 0;
   private confirmedPose: HandPose = "none";
 
   private paused = false;
@@ -78,6 +79,7 @@ export class GestureStateMachine {
   private isDragging = false;
   private pinchStartX = 0;
   private pinchStartY = 0;
+  private pinchStartMs = 0;
 
   private prevX: number | null = null;
   private prevY: number | null = null;
@@ -104,6 +106,7 @@ export class GestureStateMachine {
   // Pre-pinch hover freeze coordinates
   private lockedX: number | null = null;
   private lockedY: number | null = null;
+  private prevPinchRatio = 1;
 
   constructor(config: Partial<StateMachineConfig> = {}) {
     this.cfg = { ...DEFAULT_CONFIG, ...config };
@@ -112,6 +115,7 @@ export class GestureStateMachine {
   public reset(): void {
     this.candidatePose = "none";
     this.candidateCount = 0;
+    this.candidateStartMs = 0;
     this.confirmedPose = "none";
     this.isPinching = false;
     this.isDragging = false;
@@ -125,6 +129,7 @@ export class GestureStateMachine {
     this.openPalmRefreshed = false;
     this.lockedX = null;
     this.lockedY = null;
+    this.prevPinchRatio = 1;
   }
 
   private resetDwell(): void {
@@ -138,15 +143,20 @@ export class GestureStateMachine {
     const events: GestureEvent[] = [];
     const { timestampMs, pinchRatio = 1, pointDirection = "neutral" } = input;
     let { pose, x, y } = input;
+    const unfrozenX = x;
+    const unfrozenY = y;
 
     // Schmitt-trigger hysteresis for pinch + pre-pinch hover freeze
-    if (this.confirmedPose === "pinch" && pinchRatio <= 0.44) {
+    if (this.confirmedPose === "pinch" && pinchRatio <= 0.43) {
       pose = "pinch";
     } else if (pose === "pinch" && pinchRatio > 0.36 && this.confirmedPose !== "pinch") {
       pose = "point";
     }
 
-    if (pinchRatio < 0.48 && this.lockedX !== null && this.lockedY !== null && !this.isDragging) {
+    const isClosingPinch = pinchRatio < 0.52 && pinchRatio < this.prevPinchRatio - 0.015;
+    this.prevPinchRatio = pinchRatio;
+
+    if ((pinchRatio < 0.42 || isClosingPinch) && this.lockedX !== null && this.lockedY !== null && !this.isDragging) {
       x = this.lockedX;
       y = this.lockedY;
     } else if (!this.isDragging) {
@@ -154,17 +164,29 @@ export class GestureStateMachine {
       this.lockedY = y;
     }
 
-    // 1. Confirm pose across N consecutive frames to reduce jitter misfires
+    // 1. Confirm pose across both frame count (>= 2) and time duration for framerate independence
     if (pose === this.candidatePose) {
       this.candidateCount += 1;
     } else {
       this.candidatePose = pose;
       this.candidateCount = 1;
+      this.candidateStartMs = timestampMs;
     }
 
-    const requiredFrames = pose === "open_palm" ? Math.max(this.cfg.poseConfirmFrames, 5) : this.cfg.poseConfirmFrames;
+    const requiredConfirmMs =
+      pose === "open_palm"
+        ? 165
+        : pose === "fist" || pose === "three_finger"
+          ? 135
+          : pose === "two_finger"
+            ? 100
+            : pose === "point" || pose === "pinch"
+              ? 30
+              : 65;
+
     if (
-      this.candidateCount >= requiredFrames &&
+      this.candidateCount >= 2 &&
+      timestampMs - this.candidateStartMs >= requiredConfirmMs &&
       this.confirmedPose !== this.candidatePose
     ) {
       const prevConfirmed = this.confirmedPose;
@@ -193,13 +215,14 @@ export class GestureStateMachine {
         this.resetDwell();
         this.upHoldStartMs = null;
         this.downHoldStartMs = null;
-        const dist = Math.hypot(x - this.pinchStartX, y - this.pinchStartY);
-        if (!this.isDragging && dist >= this.cfg.dragDistanceThreshold) {
+        const dist = Math.hypot(unfrozenX - this.pinchStartX, unfrozenY - this.pinchStartY);
+        const heldMs = timestampMs - this.pinchStartMs;
+        if (!this.isDragging && heldMs >= 160 && dist >= this.cfg.dragDistanceThreshold) {
           this.isDragging = true;
           events.push({ type: "drag_start", x: this.pinchStartX, y: this.pinchStartY });
         }
         if (this.isDragging) {
-          events.push({ type: "drag_move", x, y });
+          events.push({ type: "drag_move", x: unfrozenX, y: unfrozenY });
         }
         break;
       }
@@ -208,7 +231,12 @@ export class GestureStateMachine {
         this.resetDwell();
         this.upHoldStartMs = null;
         this.downHoldStartMs = null;
-        events.push({ type: "scroll", dx: dx * 1800, dy: -dy * 1800 });
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+        if (absDx < 0.0006 && absDy < 0.0006) break;
+        const scrollDx = absDx >= absDy * 1.4 ? dx * 1150 : absDy >= absDx * 1.4 ? 0 : dx * 1150;
+        const scrollDy = absDy >= absDx * 1.4 ? -dy * 1150 : absDx >= absDy * 1.4 ? 0 : -dy * 1150;
+        events.push({ type: "scroll", dx: scrollDx, dy: scrollDy });
         break;
       }
 
@@ -238,12 +266,6 @@ export class GestureStateMachine {
         this.resetDwell();
         this.upHoldStartMs = null;
         this.downHoldStartMs = null;
-        if (timestampMs - this.lastDiscreteActionAt >= this.cfg.actionCooldownMs) {
-          this.lastDiscreteActionAt = timestampMs;
-          this.fistArmedForPlay = true;
-          this.lastFistAt = timestampMs;
-          events.push({ type: "media_pause" });
-        }
         break;
       }
 
@@ -253,8 +275,8 @@ export class GestureStateMachine {
         this.downHoldStartMs = null;
         if (pose === "open_palm" && this.openPalmStartMs !== null && !this.openPalmRefreshed) {
           if (
-            timestampMs - this.openPalmStartMs >= 1200 &&
-            timestampMs - this.lastDiscreteActionAt >= Math.max(this.cfg.actionCooldownMs, 3000)
+            timestampMs - this.openPalmStartMs >= 1800 &&
+            timestampMs - this.lastDiscreteActionAt >= this.cfg.actionCooldownMs
           ) {
             this.openPalmRefreshed = true;
             this.lastDiscreteActionAt = timestampMs;
@@ -332,6 +354,7 @@ export class GestureStateMachine {
     this.openPalmRefreshed = false;
     this.lockedX = null;
     this.lockedY = null;
+    this.prevPinchRatio = 1;
   }
 
   private onPoseTransition(
@@ -359,6 +382,7 @@ export class GestureStateMachine {
       this.isDragging = false;
       this.pinchStartX = x;
       this.pinchStartY = y;
+      this.pinchStartMs = timestampMs;
     }
 
     // Reset 3-finger swipe anchor when entering three_finger pose
@@ -366,6 +390,16 @@ export class GestureStateMachine {
       this.swipeAnchorX = x;
     } else {
       this.swipeAnchorX = null;
+    }
+
+    // Fist: pause playing media once on pose entry (no cooldown between transitions)
+    if (toPose === "fist" && !this.paused) {
+      if (timestampMs - this.lastDiscreteActionAt >= this.cfg.actionCooldownMs) {
+        this.lastDiscreteActionAt = timestampMs;
+        this.fistArmedForPlay = true;
+        this.lastFistAt = timestampMs;
+        events.push({ type: "media_pause" });
+      }
     }
 
     // Open palm: if preceded by fist (wrist fold) within 4s, play paused media immediately;
